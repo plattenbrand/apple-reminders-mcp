@@ -1,9 +1,9 @@
 // ABOUTME: AppleScript execution utility for Reminders app integration
 
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export interface RemindersList {
   name: string;
@@ -22,10 +22,33 @@ export interface Reminder {
   modificationDate: string;
 }
 
+/**
+ * Escapes a string for safe interpolation inside an AppleScript double-quoted
+ * string literal.  In AppleScript, the only characters that need escaping
+ * within a double-quoted string are backslash and the double-quote itself.
+ *
+ * Without this escaping a crafted input such as
+ *   `" & (do shell script "rm -rf /") & "`
+ * would break out of the string literal and execute arbitrary shell commands
+ * via AppleScript's `do shell script` statement.
+ */
+function escapeAppleScriptString(value: string): string {
+  // Escape backslashes first (must come before quote escaping)
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 export class AppleScriptExecutor {
+  /**
+   * Executes an AppleScript via `osascript`.
+   *
+   * Uses `execFile` (not `exec`) so the script is passed directly as an
+   * argument array and never interpreted by a shell.  This eliminates the
+   * shell-injection vector that existed when the script was embedded in a
+   * shell command string with `exec`.
+   */
   private async executeScript(script: string): Promise<string> {
     try {
-      const { stdout } = await execAsync(`osascript -e '${script.replace(/'/g, "\\'")}'`);
+      const { stdout } = await execFileAsync('osascript', ['-e', script]);
       return stdout.trim();
     } catch (error) {
       throw new Error(`AppleScript execution failed: ${error}`);
@@ -44,12 +67,12 @@ export class AppleScriptExecutor {
         return listNames & "|||" & listIds
       end tell
     `;
-    
+
     const result = await this.executeScript(script);
     const [namesStr, idsStr] = result.split('|||');
     const names = namesStr.split(', ');
     const ids = idsStr.split(', ');
-    
+
     return names.map((name, index) => ({
       name: name.trim(),
       id: ids[index]?.trim() || ''
@@ -57,10 +80,10 @@ export class AppleScriptExecutor {
   }
 
   async getReminders(listName?: string, completed?: boolean): Promise<Reminder[]> {
-    const listFilter = listName ? `in list "${listName}"` : '';
-    const completedFilter = completed !== undefined ? 
+    const listFilter = listName ? `in list "${escapeAppleScriptString(listName)}"` : '';
+    const completedFilter = completed !== undefined ?
       `whose completed is ${completed}` : '';
-    
+
     const script = `
       tell application "Reminders"
         set reminderData to {}
@@ -85,10 +108,10 @@ export class AppleScriptExecutor {
         return reminderData
       end tell
     `;
-    
+
     const result = await this.executeScript(script);
     if (!result) return [];
-    
+
     const reminderLines = result.split('\n').filter(line => line.trim());
     return reminderLines.map(line => {
       const parts = line.split('§§§');
@@ -113,22 +136,25 @@ export class AppleScriptExecutor {
     dueDate?: string,
     priority?: number
   ): Promise<string> {
-    const bodyScript = body ? `set body of newReminder to "${body}"` : '';
-    const dueDateScript = dueDate ? `set due date of newReminder to date "${dueDate}"` : '';
+    const safeName = escapeAppleScriptString(name);
+    const safeListName = escapeAppleScriptString(listName);
+    const bodyScript = body ? `set body of newReminder to "${escapeAppleScriptString(body)}"` : '';
+    const dueDateScript = dueDate ? `set due date of newReminder to date "${escapeAppleScriptString(dueDate)}"` : '';
+    // priority is a number — no string escaping needed
     const priorityScript = priority ? `set priority of newReminder to ${priority}` : '';
-    
+
     const script = `
       tell application "Reminders"
-        set targetList to list "${listName}"
+        set targetList to list "${safeListName}"
         set newReminder to make new reminder in targetList
-        set name of newReminder to "${name}"
+        set name of newReminder to "${safeName}"
         ${bodyScript}
         ${dueDateScript}
         ${priorityScript}
         return id of newReminder
       end tell
     `;
-    
+
     return await this.executeScript(script);
   }
 
@@ -142,41 +168,46 @@ export class AppleScriptExecutor {
       priority?: number;
     }
   ): Promise<void> {
+    const safeId = escapeAppleScriptString(reminderId);
     const updateCommands = [];
-    
-    if (updates.name) updateCommands.push(`set name of targetReminder to "${updates.name}"`);
-    if (updates.body !== undefined) updateCommands.push(`set body of targetReminder to "${updates.body}"`);
+
+    if (updates.name) updateCommands.push(`set name of targetReminder to "${escapeAppleScriptString(updates.name)}"`);
+    if (updates.body !== undefined) updateCommands.push(`set body of targetReminder to "${escapeAppleScriptString(updates.body)}"`);
+    // completed is a boolean — no escaping needed
     if (updates.completed !== undefined) updateCommands.push(`set completed of targetReminder to ${updates.completed}`);
-    if (updates.dueDate) updateCommands.push(`set due date of targetReminder to date "${updates.dueDate}"`);
+    if (updates.dueDate) updateCommands.push(`set due date of targetReminder to date "${escapeAppleScriptString(updates.dueDate)}"`);
+    // priority is a number — no escaping needed
     if (updates.priority !== undefined) updateCommands.push(`set priority of targetReminder to ${updates.priority}`);
-    
+
     const script = `
       tell application "Reminders"
-        set targetReminder to reminder id "${reminderId}"
+        set targetReminder to reminder id "${safeId}"
         ${updateCommands.join('\n        ')}
       end tell
     `;
-    
+
     await this.executeScript(script);
   }
 
   async deleteReminder(reminderId: string): Promise<void> {
+    const safeId = escapeAppleScriptString(reminderId);
     const script = `
       tell application "Reminders"
-        delete reminder id "${reminderId}"
+        delete reminder id "${safeId}"
       end tell
     `;
-    
+
     await this.executeScript(script);
   }
 
   async searchReminders(searchTerm: string): Promise<Reminder[]> {
+    const safeTerm = escapeAppleScriptString(searchTerm);
     const script = `
       tell application "Reminders"
         set foundReminders to {}
         set allReminders to every reminder
         repeat with rem in allReminders
-          if (name of rem) contains "${searchTerm}" or (body of rem) contains "${searchTerm}" then
+          if (name of rem) contains "${safeTerm}" or (body of rem) contains "${safeTerm}" then
             set reminderInfo to (name of rem) & "§§§" & ¬
               (body of rem) & "§§§" & ¬
               (completed of rem) & "§§§" & ¬
@@ -197,10 +228,10 @@ export class AppleScriptExecutor {
         return foundReminders
       end tell
     `;
-    
+
     const result = await this.executeScript(script);
     if (!result) return [];
-    
+
     const reminderLines = result.split('\n').filter(line => line.trim());
     return reminderLines.map(line => {
       const parts = line.split('§§§');
